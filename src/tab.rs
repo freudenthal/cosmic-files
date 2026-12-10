@@ -536,6 +536,10 @@ pub struct Tab {
     pub location_context_menu_index: Option<usize>,
     pub mode: Mode,
     pub scroll_opt: Option<AbsoluteOffset>,
+    /// Scroll position of each location that this tab left
+    scroll_positions: FxHashMap<Location, AbsoluteOffset>,
+    /// Scroll position to go back to when the items of the location are loaded
+    pub(crate) scroll_restore_opt: Option<AbsoluteOffset>,
     pub size_opt: Cell<Option<Size>>,
     pub content_height_opt: Cell<Option<f32>>,
     pub viewport_opt: Option<Rectangle>,
@@ -643,6 +647,8 @@ impl Tab {
             location_context_menu_index: None,
             mode: Mode::App,
             scroll_opt: None,
+            scroll_positions: FxHashMap::default(),
+            scroll_restore_opt: None,
             size_opt: Cell::new(None),
             content_height_opt: Cell::new(None),
             viewport_opt: None,
@@ -1004,6 +1010,17 @@ impl Tab {
         }
     }
 
+    /// Limit a remembered scroll position to the end of the list, which can be shorter now
+    fn limit_scroll(&self, offset: AbsoluteOffset) -> AbsoluteOffset {
+        match (self.content_height_opt.get(), self.item_view_size_opt.get()) {
+            (Some(content_height), Some(view_size)) => AbsoluteOffset {
+                x: offset.x,
+                y: offset.y.min((content_height - view_size.height).max(0.0)),
+            },
+            _ => offset,
+        }
+    }
+
     pub(crate) fn select_focus_scroll(&mut self) -> Option<AbsoluteOffset> {
         let items = self.items_opt.as_ref()?;
         let item = items.get(self.select_focus?)?;
@@ -1181,13 +1198,37 @@ impl Tab {
     }
 
     pub fn change_location(&mut self, location: &Location, history_i_opt: Option<usize>) {
-        self.location = location.normalize();
+        let new_location = location.normalize();
+
+        // Remember the scroll position of the location that is left. If its items did not load,
+        // the position to restore is still the correct one. Each search is a new location.
+        let scroll = self.scroll_restore_opt.take().or(self.scroll_opt);
+        if !matches!(self.location, Location::Search(..)) {
+            self.scroll_positions
+                .insert(self.location.clone(), scroll.unwrap_or_default());
+        }
+
+        // Restore the scroll position when going back, forward, or up, and on reload. A location
+        // that is opened in another way starts at the top.
+        let is_return = history_i_opt.is_some()
+            || new_location == self.location
+            || self
+                .location
+                .path_opt()
+                .zip(new_location.path_opt())
+                .is_some_and(|(old, new)| old.starts_with(new));
+        if is_return {
+            self.scroll_restore_opt = self.scroll_positions.get(&new_location).copied();
+        }
+
+        self.location = new_location;
         self.location_ancestors = self.location.ancestors();
         self.location_title = self.location.title();
         self.edit_location = None;
         self.items_opt = None;
-        //TODO: remember scroll by location?
         self.scroll_opt = None;
+        // The views limit the scroll position to this height, which is for the old items
+        self.content_height_opt.set(None);
         self.select_focus = None;
         self.search_context = None;
         if let Some(history_i) = history_i_opt {
@@ -2201,7 +2242,16 @@ impl Tab {
                 ));
             }
             Message::ScrollToFocused => {
-                if let Some(offset) = self.select_focus_scroll() {
+                // Go back to the remembered position first. The focused item then changes it only
+                // if the item is out of view.
+                let restore_opt = self
+                    .scroll_restore_opt
+                    .take()
+                    .map(|offset| self.limit_scroll(offset));
+                if restore_opt.is_some() {
+                    self.scroll_opt = restore_opt;
+                }
+                if let Some(offset) = self.select_focus_scroll().or(restore_opt) {
                     commands.push(Command::Iced(
                         scrollable::scroll_to(
                             self.scrollable_id.clone(),
@@ -5193,6 +5243,7 @@ mod tests {
     use std::path::PathBuf;
     use std::{fs, io};
 
+    use cosmic::iced::Size;
     use cosmic::iced::mouse::ScrollDelta;
     use cosmic::iced::runtime::keyboard::Modifiers;
     use cosmic::widget;
@@ -5201,7 +5252,10 @@ mod tests {
     use tempfile::TempDir;
     use test_log::test;
 
-    use super::{ItemMetadata, ItemThumbnail, Location, Message, Tab, respond_to_scroll_direction};
+    use super::{
+        AbsoluteOffset, Instant, ItemMetadata, ItemThumbnail, Location, Message, SearchLocation,
+        Tab, View, respond_to_scroll_direction,
+    };
     use crate::app::test_utils::{
         NAME_LEN, NUM_DIRS, NUM_FILES, NUM_HIDDEN, NUM_NESTED, assert_eq_tab_path, empty_fs,
         eq_path_item, filter_dirs, read_dir_sorted, simple_fs, tab_click_new,
@@ -5454,6 +5508,245 @@ mod tests {
         }
         assert_eq_tab_path(&tab, path);
 
+        Ok(())
+    }
+
+    /// Number of folders in each long list of [`tall_tab`].
+    const TALL_DIRS: usize = 100;
+
+    /// Open a tab on a folder that is longer than the view. Its folder `dir-050` is long too, and
+    /// the other folders are empty.
+    fn tall_tab() -> io::Result<(TempDir, Tab)> {
+        let fs = empty_fs()?;
+        for i in 0..TALL_DIRS {
+            std::fs::create_dir(fs.path().join(format!("dir-{i:03}")))?;
+        }
+        for i in 0..TALL_DIRS {
+            std::fs::create_dir(fs.path().join(format!("dir-050/sub-{i:03}")))?;
+        }
+
+        let mut tab = Tab::new(
+            Location::Path(fs.path().into()),
+            TabConfig {
+                view: View::List,
+                ..TabConfig::default()
+            },
+            ThumbCfg::default(),
+            None,
+            widget::Id::unique(),
+            None,
+        );
+        tab.size_opt.set(Some(Size::new(800.0, 600.0)));
+        load(&mut tab, None);
+        Ok((fs, tab))
+    }
+
+    /// Do what the app does when the items of the location arrive: set them, draw the list, then
+    /// scroll to the focused item.
+    fn load(tab: &mut Tab, selected: Option<PathBuf>) {
+        let (parent_item_opt, items) = tab.location.scan(IconSizes::default());
+        tab.parent_item_opt = parent_item_opt;
+        tab.set_items(items);
+        if let Some(path) = selected {
+            tab.select_paths(vec![path]);
+        }
+        drop(tab.list_view());
+        tab.update(Message::ScrollToFocused, Modifiers::empty());
+    }
+
+    /// Send `message`, then load the new location with the folder that was left selected.
+    fn go(tab: &mut Tab, message: Message) {
+        let left = tab.location.path_opt().cloned();
+        tab.update(message, Modifiers::empty());
+        load(tab, left);
+    }
+
+    fn scroll(tab: &mut Tab, y: f32) {
+        tab.scroll_opt = Some(AbsoluteOffset { x: 0.0, y });
+    }
+
+    fn scroll_y(tab: &Tab) -> f32 {
+        tab.scroll_opt.map_or(0.0, |offset| offset.y)
+    }
+
+    /// Offset that puts `dir-050` in the middle of the list, not at its edge.
+    fn middle(tab: &Tab) -> f32 {
+        let items = tab.items_opt.as_ref().expect("items should be loaded");
+        let item = items
+            .iter()
+            .find(|item| item.name == "dir-050")
+            .expect("dir-050 should be in the list");
+        let rect = item.state.rect_opt.get().expect("list should be drawn");
+        rect.y - 200.0
+    }
+
+    #[test]
+    fn tab_back_and_forward_restore_scroll() -> io::Result<()> {
+        let (fs, mut tab) = tall_tab()?;
+        let parent_y = middle(&tab);
+        scroll(&mut tab, parent_y);
+
+        go(
+            &mut tab,
+            Message::Location(Location::Path(fs.path().join("dir-050"))),
+        );
+        assert_eq!(scroll_y(&tab), 0.0, "a folder that is opened starts at top");
+        scroll(&mut tab, 700.0);
+
+        go(&mut tab, Message::GoPrevious);
+        assert_eq!(scroll_y(&tab), parent_y);
+
+        go(&mut tab, Message::GoNext);
+        assert_eq!(scroll_y(&tab), 700.0);
+        Ok(())
+    }
+
+    #[test]
+    fn tab_up_and_ancestor_restore_scroll() -> io::Result<()> {
+        let (fs, mut tab) = tall_tab()?;
+        let parent_y = middle(&tab);
+        scroll(&mut tab, parent_y);
+
+        go(
+            &mut tab,
+            Message::Location(Location::Path(fs.path().join("dir-050"))),
+        );
+        go(&mut tab, Message::LocationUp);
+        assert_eq!(scroll_y(&tab), parent_y);
+
+        // Two levels down, then a click on the breadcrumb of the first folder. The folder that
+        // was left is not in the list, so only the saved position can give the result.
+        for dir in ["dir-050", "dir-050/sub-000"] {
+            go(
+                &mut tab,
+                Message::Location(Location::Path(fs.path().join(dir))),
+            );
+        }
+        go(
+            &mut tab,
+            Message::Location(Location::Path(fs.path().into())),
+        );
+        assert_eq!(scroll_y(&tab), parent_y);
+        Ok(())
+    }
+
+    #[test]
+    fn tab_open_again_starts_at_top() -> io::Result<()> {
+        let (fs, mut tab) = tall_tab()?;
+        let tall = Location::Path(fs.path().join("dir-050"));
+
+        go(&mut tab, Message::Location(tall.clone()));
+        scroll(&mut tab, 700.0);
+        go(&mut tab, Message::LocationUp);
+        go(&mut tab, Message::Location(tall));
+        assert_eq!(scroll_y(&tab), 0.0);
+        Ok(())
+    }
+
+    #[test]
+    fn tab_reload_keeps_scroll() -> io::Result<()> {
+        let (_fs, mut tab) = tall_tab()?;
+        scroll(&mut tab, 700.0);
+
+        tab.update(Message::Reload, Modifiers::empty());
+        load(&mut tab, None);
+        assert_eq!(scroll_y(&tab), 700.0);
+        Ok(())
+    }
+
+    #[test]
+    fn tab_back_twice_before_load_keeps_scroll() -> io::Result<()> {
+        let (fs, mut tab) = tall_tab()?;
+        let parent_y = middle(&tab);
+        scroll(&mut tab, parent_y);
+
+        go(
+            &mut tab,
+            Message::Location(Location::Path(fs.path().join("dir-050"))),
+        );
+        scroll(&mut tab, 700.0);
+        go(
+            &mut tab,
+            Message::Location(Location::Path(fs.path().join("dir-050/sub-000"))),
+        );
+
+        // `dir-050` does not load before the second message
+        tab.update(Message::GoPrevious, Modifiers::empty());
+        go(&mut tab, Message::GoPrevious);
+        assert_eq!(scroll_y(&tab), parent_y);
+
+        go(&mut tab, Message::GoNext);
+        assert_eq!(scroll_y(&tab), 700.0);
+        Ok(())
+    }
+
+    #[test]
+    fn tab_search_is_not_remembered_but_keeps_folder_scroll() -> io::Result<()> {
+        let (fs, mut tab) = tall_tab()?;
+        let folder = Location::Path(fs.path().into());
+        scroll(&mut tab, 700.0);
+
+        let search = Location::Search(
+            SearchLocation::Path(fs.path().into()),
+            "sub".to_string(),
+            false,
+            Instant::now(),
+        );
+        tab.change_location(&search, None);
+        assert!(tab.scroll_restore_opt.is_none());
+        scroll(&mut tab, 300.0);
+
+        // Closing the search goes back to the folder
+        tab.change_location(&folder, None);
+        load(&mut tab, None);
+        assert_eq!(scroll_y(&tab), 700.0);
+        assert!(
+            tab.scroll_positions
+                .keys()
+                .all(|location| !matches!(location, Location::Search(..)))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn tab_restore_scroll_is_limited_to_shorter_list() -> io::Result<()> {
+        let (fs, mut tab) = tall_tab()?;
+        let child = Location::Path(fs.path().join("dir-050"));
+        let remove = |range: std::ops::Range<usize>| -> io::Result<()> {
+            for i in range.filter(|i| *i != 50) {
+                std::fs::remove_dir_all(fs.path().join(format!("dir-{i:03}")))?;
+            }
+            Ok(())
+        };
+        scroll(&mut tab, 4000.0);
+
+        // The list is shorter, but it can still scroll
+        go(&mut tab, Message::Location(child.clone()));
+        remove(60..100)?;
+        go(&mut tab, Message::GoPrevious);
+        let content_height = tab.content_height_opt.get().expect("list should be drawn");
+        assert!(scroll_y(&tab) > 0.0 && scroll_y(&tab) < content_height);
+
+        // All items are in view, so there is no scroll
+        scroll(&mut tab, 2000.0);
+        go(&mut tab, Message::Location(child));
+        remove(3..60)?;
+        go(&mut tab, Message::GoPrevious);
+        assert_eq!(scroll_y(&tab), 0.0);
+        Ok(())
+    }
+
+    #[test]
+    fn tab_change_location_forgets_content_height() -> io::Result<()> {
+        let (fs, mut tab) = tall_tab()?;
+        assert!(tab.content_height_opt.get().is_some());
+
+        // The height limits which rows are drawn, so the value of a short folder must not stay
+        tab.update(
+            Message::Location(Location::Path(fs.path().join("dir-050"))),
+            Modifiers::empty(),
+        );
+        assert_eq!(tab.content_height_opt.get(), None);
         Ok(())
     }
 

@@ -4673,10 +4673,14 @@ impl Application for App {
 
                         let mut tasks = Vec::with_capacity(2);
 
+                        let scroll_to_focused =
+                            selection_paths.is_some() || tab.scroll_restore_opt.is_some();
                         if let Some(selection_paths) = selection_paths {
                             tab.select_paths(selection_paths);
-
-                            // Ensure selected path is scrolled to after redraw
+                        }
+                        if scroll_to_focused {
+                            // Restore the scroll position and ensure selected path is scrolled to
+                            // after redraw
                             tasks.push(Task::done(cosmic::action::app(Message::TabMessage(
                                 Some(entity),
                                 tab::Message::ScrollToFocused,
