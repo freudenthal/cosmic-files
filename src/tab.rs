@@ -5500,6 +5500,53 @@ mod tests {
         Ok(())
     }
 
+    /// Open `to` from the folder `from`, and return the paths that the app is told to select.
+    fn selected_after_leaving(from: PathBuf, to: PathBuf) -> Option<Vec<PathBuf>> {
+        let mut tab = Tab::new(
+            Location::Path(from),
+            TabConfig::default(),
+            ThumbCfg::default(),
+            None,
+            widget::Id::unique(),
+            None,
+        );
+        tab.update(Message::Location(Location::Path(to)), Modifiers::empty())
+            .into_iter()
+            .find_map(|command| match command {
+                super::Command::ChangeLocation(_, _, selected_paths) => Some(selected_paths),
+                _ => None,
+            })
+            .expect("the location should change")
+    }
+
+    #[test]
+    fn tab_leaving_a_folder_selects_it_in_the_ancestor() -> io::Result<()> {
+        let fs = empty_fs()?;
+        let a = fs.path().join("a");
+        let b = a.join("b");
+        let c = b.join("c");
+        let other = fs.path().join("other");
+        std::fs::create_dir_all(&c)?;
+        std::fs::create_dir(&other)?;
+
+        assert_eq!(
+            selected_after_leaving(c, a.clone()),
+            Some(vec![b.clone()]),
+            "more than one level up"
+        );
+        assert_eq!(
+            selected_after_leaving(b.clone(), a),
+            Some(vec![b.clone()]),
+            "one level up"
+        );
+        assert_eq!(
+            selected_after_leaving(b, other),
+            None,
+            "a folder that is not an ancestor"
+        );
+        Ok(())
+    }
+
     #[test]
     fn tab_goprev_moves_backward_in_history() -> io::Result<()> {
         let (fs, mut tab, dirs) = tab_history()?;
