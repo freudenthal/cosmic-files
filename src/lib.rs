@@ -20,6 +20,7 @@ pub mod clipboard;
 pub mod config;
 mod context_action;
 pub mod dialog;
+mod file_version;
 pub mod format_time;
 pub mod item;
 mod key_bind;
