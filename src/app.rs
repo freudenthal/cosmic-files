@@ -611,6 +611,33 @@ fn dialog_supports_arrow_focus(dialog_page: &DialogPage) -> bool {
     )
 }
 
+/// Moves the focus when an arrow key is pressed while such a dialog is shown.
+fn dialog_arrow_focus(dialog_page: Option<&DialogPage>, key: &Key) -> Option<Task<Message>> {
+    if !dialog_page.is_some_and(dialog_supports_arrow_focus) {
+        return None;
+    }
+    match key {
+        Key::Named(Named::ArrowRight | Named::ArrowDown) => Some(operation::focus_next()),
+        Key::Named(Named::ArrowLeft | Named::ArrowUp) => Some(operation::focus_previous()),
+        _ => None,
+    }
+}
+
+/// Keeps the keyboard focus out of the desktop while a dialog is open.
+///
+/// In desktop mode, a dialog is a window of its own, and focus operations go through the widgets of
+/// all windows. The modal popover of the main window does the same for dialogs in the app.
+fn desktop_content<'a>(
+    content: impl Into<Element<'a, Message>>,
+    dialog_open: bool,
+) -> Element<'a, Message> {
+    let mut popover = widget::popover(content).modal(true);
+    if dialog_open {
+        popover = popover.popup(space::horizontal().width(Length::Shrink));
+    }
+    popover.into()
+}
+
 pub struct DialogPages {
     pages: VecDeque<DialogPage>,
 }
@@ -3331,23 +3358,18 @@ impl Application for App {
                 let in_surface_ids = self.surface_ids.values().any(|id| *id == window_id);
                 #[cfg(not(all(feature = "wayland", feature = "desktop-applet")))]
                 let in_surface_ids = false;
-                if self.core.main_window_id() == Some(window_id) || in_surface_ids {
-                    if self
-                        .dialog_pages
-                        .front()
-                        .is_some_and(dialog_supports_arrow_focus)
-                    {
-                        match key {
-                            Key::Named(Named::ArrowRight) | Key::Named(Named::ArrowDown) => {
-                                return operation::focus_next();
-                            }
-                            Key::Named(Named::ArrowLeft) | Key::Named(Named::ArrowUp) => {
-                                return operation::focus_previous();
-                            }
-                            _ => {}
-                        }
-                    }
-
+                let is_main = self.core.main_window_id() == Some(window_id) || in_surface_ids;
+                // In desktop mode, the dialog is a window of its own
+                let is_dialog = self
+                    .windows
+                    .get(&window_id)
+                    .is_some_and(|window| matches!(window.kind, WindowKind::Dialogs(_)));
+                if (is_main || is_dialog)
+                    && let Some(task) = dialog_arrow_focus(self.dialog_pages.front(), &key)
+                {
+                    return task;
+                }
+                if is_main {
                     let entity = self.tab_model.active();
                     for (key_bind, action) in &self.key_binds {
                         if key_bind.matches(modifiers, &key, Some(&physical_key)) {
@@ -6559,7 +6581,7 @@ impl Application for App {
                     // The toaster is added on top of an empty element to ensure that it does not override context menus
                     tab_column =
                         tab_column.push(widget::toaster(&self.toasts, widget::space::horizontal()));
-                    return if let Some(margin) = self.margin.get(&id) {
+                    let content = if let Some(margin) = self.margin.get(&id) {
                         if margin.0 >= 0. || margin.2 >= 0. {
                             tab_column = widget::column::with_children([
                                 space::vertical().height(margin.0).into(),
@@ -6579,6 +6601,7 @@ impl Application for App {
                     } else {
                         tab_column.into()
                     };
+                    return desktop_content(content, self.dialog_pages.front().is_some());
                 }
                 WindowKind::DesktopViewOptions => self.desktop_view_options(),
                 WindowKind::Dialogs(id) => match self.dialog() {
@@ -7264,5 +7287,123 @@ pub(crate) mod test_utils {
             path.display(),
             tab_path.display()
         );
+    }
+}
+
+#[cfg(test)]
+mod desktop_dialog_tests {
+    use cosmic::iced::advanced::renderer::Headless;
+    use cosmic::iced::core::widget::Operation;
+    use cosmic::iced::core::widget::operation::{Focusable, Outcome, focusable};
+    use cosmic::iced::runtime::user_interface::{Cache, UserInterface};
+    use cosmic::iced::{Font, Pixels, Rectangle, Size};
+    use test_log::test;
+
+    use super::*;
+
+    type Ui<'a> = UserInterface<'a, Message, cosmic::Theme, cosmic::Renderer>;
+
+    /// Finds the position of the focused widget.
+    #[derive(Default)]
+    struct FocusedIndex {
+        next: usize,
+        focused: Vec<usize>,
+    }
+
+    impl Operation for FocusedIndex {
+        fn focusable(&mut self, _: Option<&widget::Id>, _: Rectangle, state: &mut dyn Focusable) {
+            if state.is_focused() {
+                self.focused.push(self.next);
+            }
+            self.next += 1;
+        }
+
+        fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+            operate(self);
+        }
+    }
+
+    fn buttons(count: usize) -> Element<'static, Message> {
+        widget::column::with_children(
+            (0..count)
+                .map(|_| {
+                    widget::button::standard("button")
+                        .on_press(Message::DialogCancel)
+                        .into()
+                })
+                .collect::<Vec<_>>(),
+        )
+        .into()
+    }
+
+    /// Runs an operation on all windows, in the same way as the iced runtime.
+    fn operate(
+        windows: &mut [Ui<'_>],
+        renderer: &cosmic::Renderer,
+        operation: impl Operation + 'static,
+    ) {
+        let mut current: Option<Box<dyn Operation>> = Some(Box::new(operation));
+        while let Some(mut operation) = current.take() {
+            for window in windows.iter_mut() {
+                window.operate(renderer, operation.as_mut());
+            }
+            if let Outcome::Chain(next) = operation.finish() {
+                current = Some(next);
+            }
+        }
+    }
+
+    /// Presses Tab with two desktop icons and a dialog that has two buttons. Returns the focused
+    /// button of the dialog after each press. None means that the focus is not in the dialog.
+    fn tab_through_dialog(dialog_open: bool, presses: usize) -> Vec<Option<usize>> {
+        let mut renderer = futures::executor::block_on(<cosmic::Renderer as Headless>::new(
+            Font::default(),
+            Pixels(14.0),
+            Some("tiny-skia"),
+        ))
+        .expect("software renderer");
+        let size = Size::new(640.0, 480.0);
+        let mut windows = [desktop_content(buttons(2), dialog_open), buttons(2)]
+            .map(|view| Ui::build(view, size, Cache::default(), &mut renderer));
+        (0..presses)
+            .map(|_| {
+                operate(&mut windows, &renderer, focusable::focus_next());
+                let mut index = FocusedIndex::default();
+                windows[1].operate(&renderer, &mut index);
+                index.focused.first().copied()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn tab_stays_in_the_dialog_of_the_desktop() {
+        assert_eq!(
+            tab_through_dialog(true, 4),
+            [Some(0), Some(1), Some(0), Some(1)]
+        );
+    }
+
+    #[test]
+    fn tab_reaches_the_desktop_without_a_dialog() {
+        assert_eq!(tab_through_dialog(false, 4), [None, None, Some(0), Some(1)]);
+    }
+
+    #[test]
+    fn arrow_keys_move_the_focus_only_in_delete_dialogs() {
+        let delete = DialogPage::PermanentlyDelete {
+            paths: Box::default(),
+        };
+        let empty_trash = DialogPage::EmptyTrash;
+        for key in [
+            Named::ArrowLeft,
+            Named::ArrowRight,
+            Named::ArrowUp,
+            Named::ArrowDown,
+        ] {
+            assert!(dialog_arrow_focus(Some(&delete), &Key::Named(key)).is_some());
+            assert!(dialog_arrow_focus(Some(&empty_trash), &Key::Named(key)).is_none());
+            assert!(dialog_arrow_focus(None, &Key::Named(key)).is_none());
+        }
+        assert!(dialog_arrow_focus(Some(&delete), &Key::Named(Named::Enter)).is_none());
     }
 }
