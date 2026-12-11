@@ -4774,7 +4774,7 @@ impl Tab {
 
                     impl Hash for Wrapper {
                         fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-                            self.path.hash(state);
+                            thumbnail_job_id(&self.path, &self.metadata).hash(state);
                         }
                     }
 
@@ -5198,6 +5198,12 @@ pub fn text_editor_class(
     }
 }
 
+/// Identity of a thumbnail job. If the file changes while a job runs, a new job starts, and the
+/// result of the old one is dropped.
+fn thumbnail_job_id<'a>(path: &'a Path, metadata: &ItemMetadata) -> (&'a Path, FileVersion) {
+    (path, FileVersion::from_item(metadata))
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
@@ -5464,6 +5470,28 @@ mod tests {
         }
         assert_eq_tab_path(&tab, path);
 
+        Ok(())
+    }
+
+    #[test]
+    fn thumbnail_job_changes_with_the_file() -> io::Result<()> {
+        let fs = empty_fs()?;
+        let path = fs.path().join("image.png");
+        let metadata = |content: &str, seconds| -> io::Result<ItemMetadata> {
+            std::fs::write(&path, content)?;
+            std::fs::File::options()
+                .write(true)
+                .open(&path)?
+                .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(seconds))?;
+            let item = crate::item::item_from_path(&path, IconSizes::default());
+            Ok(item.map_err(io::Error::other)?.metadata)
+        };
+        let job = |metadata: &ItemMetadata| super::thumbnail_job_id(&path, metadata).1;
+
+        let first = job(&metadata("one", 1000)?);
+        assert_eq!(first, job(&metadata("one", 1000)?));
+        assert_ne!(first, job(&metadata("two", 1001)?));
+        assert_ne!(first, job(&metadata("three", 1000)?));
         Ok(())
     }
 
