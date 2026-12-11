@@ -19,11 +19,19 @@ use url::Url;
 // that a fix (e.g. installing a thumbnailer) is picked up the same day.
 const FAIL_MARKER_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 
+/// Our own key for the exact modification time. `Thumb::MTime` has only seconds, so two versions
+/// of a file with the same size and second look the same. Thumbnails from other programs do not
+/// have this key.
+const MTIME_NANOS_KEY: &str = "X-CosmicFiles::MTimeNanos";
+
 /// Implements thumbnail caching based on the freedesktop.org Thumbnail Managing Standard.
 /// <https://specifications.freedesktop.org/thumbnail-spec/latest>/
 pub struct ThumbnailCacher {
     file_path: PathBuf,
     file_uri: String,
+    /// Metadata of the file from before it was read. If the file changes while its thumbnail is
+    /// made, the saved time is too old, and the thumbnail is made again.
+    file_metadata: Option<fs::Metadata>,
     thumbnail_dir: PathBuf,
     thumbnail_path: PathBuf,
     thumbnail_size: ThumbnailSize,
@@ -59,6 +67,7 @@ impl ThumbnailCacher {
         Ok(Self {
             file_path: file_path.to_path_buf(),
             file_uri,
+            file_metadata: fs::metadata(file_path).ok(),
             thumbnail_dir,
             thumbnail_path,
             thumbnail_size,
@@ -186,15 +195,18 @@ impl ThumbnailCacher {
 
         text_chunks.insert("Software".to_string(), "COSMIC Files".to_string());
         text_chunks.insert("Thumb::URI".to_string(), self.file_uri.clone());
-        let metadata = std::fs::metadata(&self.file_path)?;
+        let metadata = self
+            .file_metadata
+            .as_ref()
+            .ok_or("The metadata of the file could not be read.")?;
         let size = metadata.len();
         text_chunks.insert("Thumb::Size".to_string(), size.to_string());
         let mtime = metadata
             .modified()?
             .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
-        text_chunks.insert("Thumb::MTime".to_string(), mtime.to_string());
+            .unwrap_or_default();
+        text_chunks.insert("Thumb::MTime".to_string(), mtime.as_secs().to_string());
+        text_chunks.insert(MTIME_NANOS_KEY.to_string(), mtime.as_nanos().to_string());
 
         for (keyword, text) in text_chunks {
             encoder.add_text_chunk(keyword, text)?;
@@ -268,12 +280,17 @@ impl ThumbnailCacher {
                     return false;
                 }
             };
-            let mtime = modified
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs()
-                .to_string();
-            if *thumb_mtime != mtime {
+            let mtime = modified.duration_since(UNIX_EPOCH).unwrap_or_default();
+            if *thumb_mtime != mtime.as_secs().to_string() {
+                return false;
+            }
+
+            // The exact time must match if it is present.
+            let thumb_nanos = texts
+                .iter()
+                .find(|&text| text.keyword == MTIME_NANOS_KEY)
+                .map(|t| &t.text);
+            if thumb_nanos.is_some_and(|nanos| *nanos != mtime.as_nanos().to_string()) {
                 return false;
             }
         } else {
@@ -415,8 +432,108 @@ static THUMBNAIL_CACHE_BASE_DIR: LazyLock<Option<PathBuf>> = LazyLock::new(|| {
 
 #[cfg(test)]
 mod tests {
-    use super::{FAIL_MARKER_TTL, is_fail_marker_expired};
-    use std::time::Duration;
+    use super::*;
+
+    /// A cacher that does not use the thumbnail cache of the user
+    fn test_cacher(dir: &Path) -> ThumbnailCacher {
+        let file_path = dir.join("image.png");
+        fs::write(&file_path, "old").expect("write file");
+        set_modified(&file_path, 1000);
+        let file_metadata = fs::metadata(&file_path).ok();
+        ThumbnailCacher {
+            file_uri: thumbnail_uri(&file_path).expect("file URI"),
+            file_path,
+            file_metadata,
+            thumbnail_dir: dir.to_path_buf(),
+            thumbnail_path: dir.join("thumbnail.png"),
+            thumbnail_size: ThumbnailSize::from_pixel_size(128),
+            thumbnail_fail_marker_path: dir.join("fail/thumbnail.png"),
+        }
+    }
+
+    fn set_modified(path: &Path, seconds: u64) {
+        File::options()
+            .write(true)
+            .open(path)
+            .and_then(|file| file.set_modified(UNIX_EPOCH + Duration::from_secs(seconds)))
+            .expect("set file time");
+    }
+
+    fn change_file(cacher: &ThumbnailCacher) {
+        // Same size, so that only the time is different
+        fs::write(&cacher.file_path, "new").expect("write file");
+        set_modified(&cacher.file_path, 1001);
+    }
+
+    #[test]
+    fn thumbnail_is_not_valid_if_the_file_changed_while_it_was_made() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let cacher = test_cacher(dir.path());
+        cacher
+            .update_with_image(DynamicImage::new_rgba8(8, 8))
+            .expect("save thumbnail");
+        assert!(cacher.is_thumbnail_valid(&cacher.thumbnail_path));
+
+        // The cacher was made before the change, and saves the thumbnail after it
+        change_file(&cacher);
+        cacher
+            .update_with_image(DynamicImage::new_rgba8(8, 8))
+            .expect("save thumbnail");
+        assert!(!cacher.is_thumbnail_valid(&cacher.thumbnail_path));
+    }
+
+    #[test]
+    fn thumbnail_is_not_valid_if_the_file_changed_in_the_same_second() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let cacher = test_cacher(dir.path());
+        cacher
+            .update_with_image(DynamicImage::new_rgba8(8, 8))
+            .expect("save thumbnail");
+
+        // Same size and second, as when a program saves two times
+        File::options()
+            .write(true)
+            .open(&cacher.file_path)
+            .and_then(|file| file.set_modified(UNIX_EPOCH + Duration::from_millis(1_000_400)))
+            .expect("set file time");
+        assert!(!cacher.is_thumbnail_valid(&cacher.thumbnail_path));
+    }
+
+    #[test]
+    fn thumbnail_from_another_program_is_valid() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let cacher = test_cacher(dir.path());
+
+        // Only the keys that the standard requires
+        let file = File::create(&cacher.thumbnail_path).expect("create thumbnail");
+        let mut encoder = png::Encoder::new(file, 1, 1);
+        encoder.set_color(png::ColorType::Grayscale);
+        for (key, text) in [
+            ("Thumb::URI", cacher.file_uri.as_str()),
+            ("Thumb::MTime", "1000"),
+        ] {
+            encoder
+                .add_text_chunk(key.to_string(), text.to_string())
+                .expect("add text");
+        }
+        encoder
+            .write_header()
+            .and_then(|mut writer| writer.write_image_data(&[0]))
+            .expect("write thumbnail");
+        assert!(cacher.is_thumbnail_valid(&cacher.thumbnail_path));
+    }
+
+    #[test]
+    fn fail_marker_is_not_valid_if_the_file_changed_while_it_was_read() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let cacher = test_cacher(dir.path());
+        cacher.create_fail_marker().expect("save marker");
+        assert!(cacher.is_fail_marker_valid());
+
+        change_file(&cacher);
+        cacher.create_fail_marker().expect("save marker");
+        assert!(!cacher.is_fail_marker_valid());
+    }
 
     #[test]
     fn fail_marker_not_expired_within_ttl() {
