@@ -3,6 +3,8 @@ use image::ImageReader;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
+use crate::file_version::FileVersion;
+
 /// Bytes per pixel in RGBA format (Red, Green, Blue, Alpha = 4 bytes)
 pub const RGBA_BYTES_PER_PIXEL: u64 = 4;
 
@@ -353,6 +355,8 @@ pub struct LargeImageManager {
     decoding_images: HashSet<PathBuf>,
     /// Cache of decoded image handles
     decoded_images: HashMap<PathBuf, widget::image::Handle>,
+    /// Version of the file for the newest decode of each path
+    decode_versions: HashMap<PathBuf, FileVersion>,
     /// Display dimensions used for each decoded image (for resize detection)
     decoded_display_sizes: HashMap<PathBuf, (u32, u32)>,
     /// Errors encountered during decoding
@@ -372,7 +376,11 @@ impl LargeImageManager {
         self.decoding_images.contains(path)
     }
 
-    pub fn get_decoded(&self, path: &Path) -> Option<&widget::image::Handle> {
+    /// Get the decoded image, if it is for this version of the file.
+    pub fn get_decoded(&self, path: &Path, version: FileVersion) -> Option<&widget::image::Handle> {
+        if self.decode_versions.get(path) != Some(&version) {
+            return None;
+        }
         self.decoded_images.get(path)
     }
 
@@ -497,11 +505,24 @@ impl LargeImageManager {
     pub fn try_decode(
         &mut self,
         path: &PathBuf,
+        version: FileVersion,
         display_dimensions: Option<(u32, u32)>,
     ) -> (bool, Option<(u32, u32)>, u64) {
         self.clear_error(path);
         let is_currently_decoding = self.is_decoding(path);
-        let needs_redecode = self.needs_redecode_for_size(path, display_dimensions);
+        let file_changed = self
+            .decode_versions
+            .insert(path.clone(), version)
+            .is_some_and(|old_version| old_version != version);
+        if file_changed {
+            self.decoded_images.remove(path);
+            self.decoded_display_sizes.remove(path);
+            // Do not accept a decode of the old version that still runs
+            if let Some(generation) = self.decode_generations.get_mut(path) {
+                *generation += 1;
+            }
+        }
+        let needs_redecode = file_changed || self.needs_redecode_for_size(path, display_dimensions);
 
         if is_currently_decoding && !needs_redecode {
             // Get current generation for the ongoing decode
@@ -509,7 +530,7 @@ impl LargeImageManager {
             return (false, None, generation);
         }
 
-        if self.get_decoded(path).is_some() && !needs_redecode && !is_currently_decoding {
+        if self.decoded_images.contains_key(path) && !needs_redecode && !is_currently_decoding {
             let generation = self.decode_generations.get(path).copied().unwrap_or(0);
             return (false, None, generation);
         }
@@ -593,5 +614,54 @@ impl LargeImageManager {
             );
         }
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn decoded() -> widget::image::Handle {
+        widget::image::Handle::from_rgba(1, 1, vec![0; 4])
+    }
+
+    #[test]
+    fn changed_file_is_decoded_again() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("image.png");
+        let version = |path: &Path| FileVersion::new(&std::fs::metadata(path).expect("metadata"));
+        let save = |width| {
+            image::RgbaImage::new(width, 1)
+                .save(&path)
+                .expect("save image");
+        };
+        let mut manager = LargeImageManager::new();
+
+        save(1);
+        let old = version(&path);
+        let (start, _, generation) = manager.try_decode(&path, old, None);
+        assert!(start);
+        assert!(manager.store_decoded_with_generation(path.clone(), decoded(), None, generation));
+        assert!(manager.get_decoded(&path, old).is_some());
+        // The same version is not decoded again
+        assert!(!manager.try_decode(&path, old, None).0);
+
+        save(1000);
+        let new = version(&path);
+        assert_ne!(old, new);
+        assert!(manager.get_decoded(&path, new).is_none());
+        let (start, _, new_generation) = manager.try_decode(&path, new, None);
+        assert!(start);
+
+        // A late result for the old version is dropped
+        assert!(!manager.store_decoded_with_generation(path.clone(), decoded(), None, generation));
+        assert!(manager.get_decoded(&path, new).is_none());
+        assert!(manager.store_decoded_with_generation(
+            path.clone(),
+            decoded(),
+            None,
+            new_generation
+        ));
+        assert!(manager.get_decoded(&path, new).is_some());
     }
 }

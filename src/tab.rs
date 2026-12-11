@@ -47,6 +47,7 @@ use crate::config::{
     ContextActionPreset, ICON_SCALE_MAX, ICON_SIZE_GRID, IconSizes, TabConfig, ThumbCfg,
 };
 use crate::dialog::DialogKind;
+use crate::file_version::{FileVersion, image_handle};
 use crate::format_time::{FormatTime, date_time_formatter, format_time, time_formatter};
 use crate::item::{
     ChecksumState, DirSize, FileChecksums, Item, ItemMetadata, ItemThumbnail, SearchItem,
@@ -1141,6 +1142,8 @@ impl Tab {
             return Vec::new();
         };
 
+        let version = FileVersion::from_item(&item.metadata);
+
         // Clone path to avoid borrow checker issues
         let path = path.to_path_buf();
 
@@ -1151,9 +1154,9 @@ impl Tab {
             .map(|size| (size.width as u32, size.height as u32));
 
         // Try to decode the image using LargeImageManager with adaptive resolution
-        let (should_decode, target_dimensions, generation) = self
-            .large_image_manager
-            .try_decode(&path, display_dimensions);
+        let (should_decode, target_dimensions, generation) =
+            self.large_image_manager
+                .try_decode(&path, version, display_dimensions);
         if should_decode {
             vec![Command::Iced(
                 cosmic::iced::Task::perform(
@@ -2378,9 +2381,10 @@ impl Tab {
                 }
             }
             Message::Thumbnail(path, thumbnail) => {
+                let mut in_gallery = false;
                 if let Some(ref mut items) = self.items_opt {
                     let location = Location::Path(path);
-                    for item in items.iter_mut() {
+                    for (index, item) in items.iter_mut().enumerate() {
                         if item.location_opt.as_ref() == Some(&location) {
                             let handle_opt = match &thumbnail {
                                 ItemThumbnail::NotImage => None,
@@ -2401,9 +2405,14 @@ impl Tab {
                                 item.icon_handle_list_condensed = handle;
                             }
                             item.thumbnail_opt = Some(thumbnail);
+                            in_gallery = self.gallery && self.select_focus == Some(index);
                             break;
                         }
                     }
+                }
+                if in_gallery {
+                    // The file can have changed, so a large image must be decoded again
+                    commands.extend(self.trigger_async_decode());
                 }
             }
             Message::ImageDecoded(path, width, height, pixels, display_size, generation) => {
@@ -2839,6 +2848,7 @@ impl Tab {
                     let mut is_loading = false;
                     let mut error_msg_opt = None;
                     let image_handle = if let Some(path) = item.path_opt() {
+                        let version = FileVersion::from_item(&item.metadata);
                         if let Some(error_msg) = self.large_image_manager.get_error(path) {
                             error_msg_opt = Some(error_msg.clone());
                             handle.clone()
@@ -2847,11 +2857,11 @@ impl Tab {
                             is_loading = true;
                             // Use decoded handle if available (re-decode), otherwise thumbnail (initial decode)
                             self.large_image_manager
-                                .get_decoded(path)
+                                .get_decoded(path, version)
                                 .cloned()
                                 .unwrap_or_else(|| handle.clone())
                         } else if let Some(decoded_handle) =
-                            self.large_image_manager.get_decoded(path)
+                            self.large_image_manager.get_decoded(path, version)
                         {
                             // Decoded and not currently decoding --> use it
                             decoded_handle.clone()
@@ -2862,7 +2872,7 @@ impl Tab {
                                 handle.clone()
                             } else {
                                 // Normal-sized image --> load full resolution directly
-                                widget::image::Handle::from_path(path)
+                                image_handle(path, version)
                             }
                         } else {
                             // No dimensions available --> show thumbnail

@@ -6,6 +6,7 @@ use std::io::Read;
 use std::path::Path;
 use tempfile::NamedTempFile;
 
+use crate::file_version::image_handle_from_disk;
 use crate::format_size;
 use crate::item::ItemMetadata;
 use crate::large_image::{exceeds_memory_limit, should_use_tiling};
@@ -62,10 +63,7 @@ impl ItemThumbnail {
                         Err(_) => size.map(|s| (s.pixel_size(), s.pixel_size())),
                     };
 
-                    return Self::Image(
-                        widget::image::Handle::from_path(thumbnail_path),
-                        original_dims,
-                    );
+                    return Self::Image(image_handle_from_disk(&thumbnail_path), original_dims);
                 }
                 CachedThumbnail::Failed => {
                     if mime.type_() != mime::IMAGE {
@@ -173,7 +171,7 @@ impl ItemThumbnail {
                     match cacher.update_with_image(dyn_img) {
                         Ok(thumb_path) => {
                             return Self::Image(
-                                widget::image::Handle::from_path(thumb_path),
+                                image_handle_from_disk(thumb_path),
                                 Some((img_width, img_height)),
                             );
                         }
